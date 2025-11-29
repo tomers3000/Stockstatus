@@ -1,0 +1,1043 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+/**
+ * Org Chart RTL editable with free drag + smart merged (bus) connectors.
+ * Features:
+ * - Drag boxes freely (per-node offsets)
+ * - Edit title/name/role, add/remove nodes
+ * - Snap-to-grid (optional)
+ * - Save/load to localStorage
+ * - Bookmarks (named snapshots)
+ * - Line style controls
+ * - PNG export (no deps)
+ */
+
+// ---------- Types ----------
+type OrgNode = { id: string; title: string; name: string; role: string; children: OrgNode[] };
+type Pos = { x: number; y: number };
+type FontSizes = { dept: number; name: number; role: number };
+type LineStyle = { color: string; thickness: number; dash: number; opacity: number; vGap: number };
+type DragState = { id: string; startX: number; startY: number; origX: number; origY: number } | null;
+type Bookmark = {
+  id: string;
+  name: string;
+  createdAt: number;
+  payload: {
+    org: OrgNode;
+    positions: Record<string, Pos>;
+    fontSizes: FontSizes;
+    lineStyle: LineStyle;
+    selectedId: string;
+    snapEnabled: boolean;
+    gridSize: number;
+  };
+};
+
+// ---------- Initial data ----------
+const initialOrg: OrgNode = {
+  id: "root",
+  title: "חטיבת ההפצה – פעילות Apple",
+  name: "שרון הררי",
+  role: "מנהל חטיבת ההפצה של פעילות Apple",
+  children: [
+    {
+      id: "finance",
+      title: "כספים",
+      name: "קרן רג׳ואן",
+      role: "סמנכ״ל כספים",
+      children: [
+        {
+          id: "finance-1",
+          title: "צוות ספקים ובנקים",
+          name: "",
+          role: "",
+          children: [
+            { id: "finance-1-1", title: "", name: "אוריאנה", role: "חברת צוות", children: [] },
+            { id: "finance-1-2", title: "", name: "דריה", role: "חברת צוות", children: [] }
+          ]
+        },
+        {
+          id: "finance-3",
+          title: "צוות לקוחות וגביה",
+          name: "",
+          role: "",
+          children: [
+            { id: "finance-3-1", title: "", name: "סיגל", role: "חברת צוות", children: [] },
+            { id: "finance-3-2", title: "", name: "טאטיאנה", role: "חברת צוות", children: [] },
+            { id: "finance-3-3", title: "", name: "גיא", role: "חבר צוות", children: [] }
+          ]
+        },
+        {
+          id: "finance-2",
+          title: "שירות לקוחות",
+          name: "",
+          role: "",
+          children: [{ id: "finance-2-1", title: "", name: "שיראל", role: "חבר צוות", children: [] }]
+        }
+      ]
+    },
+    {
+      id: "sales",
+      title: "מכירות",
+      name: "",
+      role: "מחלקת מכירות",
+      children: [
+        { id: "sales-1", title: "", name: "מאי", role: "חברת צוות מכירות", children: [] },
+        { id: "sales-2", title: "", name: "רועי", role: "חבר צוות מכירות", children: [] },
+        { id: "sales-3", title: "", name: "קריו", role: "חבר צוות מכירות", children: [] },
+        { id: "sales-4", title: "", name: "שלומי", role: "חבר צוות מכירות", children: [] },
+        { id: "sales-5", title: "", name: "אורי", role: "חבר צוות מכירות", children: [] },
+        { id: "sales-6", title: "", name: "עדי", role: "חברת צוות מכירות", children: [] },
+        { id: "sales-7", title: "", name: "אביבית", role: "חברת צוות מכירות", children: [] }
+      ]
+    },
+    {
+      id: "planning",
+      title: "פלנינג",
+      name: "תומר שמי",
+      role: "מנהל פלנינג",
+      children: [
+        {
+          id: "bo",
+          title: "בק אופיס",
+          name: "",
+          role: "",
+          children: [
+            { id: "bo-1", title: "", name: "ענת", role: "חברת צוות בק אופיס", children: [] },
+            { id: "bo-2", title: "", name: "ספיר", role: "חברת צוות בק אופיס", children: [] },
+            { id: "bo-3", title: "", name: "נוגה", role: "חברת צוות בק אופיס", children: [] },
+            { id: "bo-4", title: "", name: "גפן", role: "חברת צוות בק אופיס", children: [] }
+          ]
+        },
+        {
+          id: "trade",
+          title: "סחר",
+          name: "",
+          role: "",
+          children: [
+            { id: "trade-1", title: "", name: "שי", role: "מנהל צוות", children: [] },
+            { id: "trade-2", title: "", name: "יוליה", role: "פלנינג", children: [] },
+            { id: "trade-3", title: "", name: "", role: "קניין", children: [] }
+          ]
+        }
+      ]
+    }
+  ]
+};
+
+const initialLine: LineStyle = { color: "#cbd5e1", thickness: 1, dash: 0, opacity: 1, vGap: 28 };
+
+// ---------- Helpers (immutable) ----------
+const uid = () => Math.random().toString(36).slice(2, 9);
+const mapTree = (n: OrgNode, fn: (x: OrgNode) => OrgNode): OrgNode => fn({ ...n, children: n.children.map((c) => mapTree(c, fn)) });
+const findNode = (r: OrgNode, id: string): OrgNode | null =>
+  r.id === id ? r : r.children.map((c) => findNode(c, id)).find(Boolean) || null;
+const updateNode = (r: OrgNode, id: string, patch: Partial<OrgNode>) => mapTree(r, (n) => (n.id === id ? { ...n, ...patch } : n));
+const addChild = (r: OrgNode, pid: string, child: OrgNode) => mapTree(r, (n) => (n.id === pid ? { ...n, children: [...n.children, child] } : n));
+const removeNode = (r: OrgNode, id: string) => mapTree(r, (n) => ({ ...n, children: n.children.filter((c) => c.id !== id) }));
+const edgesOf = (r: OrgNode) => {
+  const out: { parentId: string; childId: string }[] = [];
+  const walk = (n: OrgNode) => n.children.forEach((c) => (out.push({ parentId: n.id, childId: c.id }), walk(c)));
+  walk(r);
+  return out;
+};
+
+// ---------- UI bits ----------
+const accents: Record<string, string> = {
+  כספים: "border-t-indigo-200",
+  מכירות: "border-t-amber-200",
+  פלנינג: "border-t-emerald-200",
+  סחר: "border-t-emerald-100",
+  "בק אופיס": "border-t-slate-200",
+  "צוות ספקים ובנקים": "border-t-slate-200",
+  "שירות לקוחות": "border-t-slate-200",
+  "צוות לקוחות וגביה": "border-t-slate-200"
+};
+
+function Box({
+  node,
+  level,
+  selected,
+  pos,
+  onSelect,
+  onPointerDown,
+  fontSizes,
+  registerRef
+}: {
+  node: OrgNode;
+  level: number;
+  selected: boolean;
+  pos: Pos;
+  onSelect: () => void;
+  onPointerDown: (e: React.PointerEvent) => void;
+  fontSizes: FontSizes;
+  registerRef: (el: HTMLButtonElement | null) => void;
+}) {
+  const accent = accents[node.title] || "border-t-slate-200";
+  const isPerson = !node.title && (!!node.name || !!node.role);
+  const isDept = !!node.title;
+  return (
+    <button
+      ref={registerRef}
+      type="button"
+      onClick={onSelect}
+      onPointerDown={onPointerDown}
+      style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}
+      className={
+        "relative z-10 bg-white border border-slate-200 rounded-2xl shadow-sm px-3 py-2.5 text-center transition cursor-grab active:cursor-grabbing select-none border-t-4 " +
+        accent +
+        (isPerson ? " w-36 min-h-[56px]" : isDept ? " w-44 min-h-[64px]" : " w-48 min-h-[72px]") +
+        (level >= 2 ? " text-sm" : "") +
+        (selected ? " ring-2 ring-slate-400" : " hover:shadow-md")
+      }
+    >
+      {node.title && (
+        <div className="font-semibold text-slate-700 mb-0.5" style={{ fontSize: fontSizes.dept }}>
+          {node.title}
+        </div>
+      )}
+      <div className="font-semibold text-slate-900" style={{ fontSize: fontSizes.name }}>
+        {node.name || ""}
+      </div>
+      {node.role && (
+        <div className="text-slate-700 mt-0.5" style={{ fontSize: fontSizes.role }}>
+          {node.role}
+        </div>
+      )}
+    </button>
+  );
+}
+
+const layouts: Record<string, string> = {
+  root: "grid grid-cols-1 md:grid-cols-3 gap-x-20 gap-y-16 items-start justify-items-center",
+  כספים: "grid grid-cols-1 md:grid-cols-3 gap-x-14 gap-y-14 items-start justify-items-center",
+  פלנינג: "grid grid-cols-1 md:grid-cols-2 gap-x-14 gap-y-12 items-start justify-items-center",
+  מכירות: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-10 gap-y-10 justify-items-center",
+  "בק אופיס": "grid grid-cols-2 gap-x-5 gap-y-10 justify-items-center"
+};
+const childrenLayout = (title: string, level: number) =>
+  level === 0 ? layouts.root : layouts[title] || "flex flex-wrap justify-center gap-x-7 gap-y-12";
+
+function Level({
+  node,
+  level,
+  selectedId,
+  onSelect,
+  positions,
+  onStartDrag,
+  fontSizes,
+  registerRef
+}: {
+  node: OrgNode;
+  level: number;
+  selectedId: string;
+  onSelect: (id: string) => void;
+  positions: Record<string, Pos>;
+  onStartDrag: (id: string, e: React.PointerEvent) => void;
+  fontSizes: FontSizes;
+  registerRef: (id: string, el: HTMLButtonElement | null) => void;
+}) {
+  const pos = positions[node.id] || { x: 0, y: 0 };
+  const kids = node.children || [];
+  return (
+    <div className="flex flex-col items-center relative">
+      <Box
+        node={node}
+        level={level}
+        selected={node.id === selectedId}
+        pos={pos}
+        onSelect={() => onSelect(node.id)}
+        onPointerDown={(e) => onStartDrag(node.id, e)}
+        fontSizes={fontSizes}
+        registerRef={(el) => registerRef(node.id, el)}
+      />
+      {kids.length > 0 && (
+        <div className={`relative z-10 mt-8 ${childrenLayout(node.title, level)}`}>
+          {kids.map((c) => (
+            <div
+              key={c.id}
+              className={`flex flex-col items-center ${level === 0 && c.title === "מכירות" ? "md:mt-24 lg:mt-28" : ""}`}
+            >
+              <Level
+                node={c}
+                level={level + 1}
+                selectedId={selectedId}
+                onSelect={onSelect}
+                positions={positions}
+                onStartDrag={onStartDrag}
+                fontSizes={fontSizes}
+                registerRef={registerRef}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TreeList({ node, selectedId, onSelect }: { node: OrgNode; selectedId: string; onSelect: (id: string) => void }) {
+  return (
+    <div className="space-y-1">
+      <button
+        type="button"
+        onClick={() => onSelect(node.id)}
+        className={`w-full text-right px-2 py-1 rounded-lg text-sm transition ${
+          node.id === selectedId ? "bg-slate-200 text-slate-900" : "hover:bg-slate-100 text-slate-700"
+        }`}
+      >
+        {node.title || node.name || "(ללא שם)"}
+      </button>
+      {node.children?.length > 0 && (
+        <div className="pr-3 border-r border-slate-200 space-y-1">
+          {node.children.map((c) => (
+            <TreeList key={c.id} node={c} selectedId={selectedId} onSelect={onSelect} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- Main ----------
+const STORAGE_KEY = "orgchart_state_v6";
+const BOOKMARKS_KEY = "orgchart_bookmarks_v1";
+
+export default function ClassicOrgChartBase() {
+  const chartRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<DragState>(null);
+  const boxRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const rafRef = useRef<number | null>(null);
+
+  const [org, setOrg] = useState<OrgNode>(initialOrg);
+  const [selectedId, setSelectedId] = useState(initialOrg.id);
+  const [positions, setPositions] = useState<Record<string, Pos>>({});
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [gridSize, setGridSize] = useState(12);
+  const [fontSizes, setFontSizes] = useState<FontSizes>({ dept: 14, name: 16, role: 14 });
+  const [lineStyle, setLineStyle] = useState<LineStyle>(initialLine);
+  const [saveMsg, setSaveMsg] = useState("");
+  const [pngMsg, setPngMsg] = useState("");
+  const [pngUrl, setPngUrl] = useState("");
+  const [pngBlobUrl, setPngBlobUrl] = useState("");
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const [bookmarkName, setBookmarkName] = useState("");
+  const [rectsTick, setRectsTick] = useState(0);
+
+  const selectedNode = useMemo(() => findNode(org, selectedId), [org, selectedId]);
+  const edges = useMemo(() => edgesOf(org), [org]);
+
+  // ---- load & resize ----
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        p.org && setOrg(p.org);
+        p.positions && setPositions(p.positions);
+        p.fontSizes && setFontSizes(p.fontSizes);
+        p.lineStyle && setLineStyle({ ...initialLine, ...p.lineStyle });
+        p.selectedId && setSelectedId(p.selectedId);
+        typeof p.snapEnabled === "boolean" && setSnapEnabled(p.snapEnabled);
+        typeof p.gridSize === "number" && setGridSize(p.gridSize);
+      }
+    } catch {}
+    try {
+      const b = localStorage.getItem(BOOKMARKS_KEY);
+      if (b) setBookmarks(JSON.parse(b));
+    } catch {}
+
+    const onResize = () => setRectsTick((t: number) => t + 1);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setRectsTick((t) => t + 1));
+    return () => cancelAnimationFrame(id);
+  }, [org, positions, fontSizes]);
+
+  const scheduleRectRefresh = () => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      setRectsTick((t) => t + 1);
+    });
+  };
+
+  // ---- persistence ----
+  const saveAll = () => {
+    try {
+      const payload = { org, positions, fontSizes, lineStyle, selectedId, snapEnabled, gridSize };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      setSaveMsg("נשמר ✅");
+      setTimeout(() => setSaveMsg(""), 1200);
+    } catch {
+      setSaveMsg("שמירה נכשלה ❌");
+    }
+  };
+
+  const resetAll = () => {
+    setOrg(initialOrg);
+    setPositions({});
+    setFontSizes({ dept: 14, name: 16, role: 14 });
+    setLineStyle(initialLine);
+    setSelectedId(initialOrg.id);
+    setSnapEnabled(true);
+    setGridSize(12);
+    setPngUrl("");
+    setPngMsg("");
+    if (pngBlobUrl) URL.revokeObjectURL(pngBlobUrl);
+    setPngBlobUrl("");
+    localStorage.removeItem(STORAGE_KEY);
+  };
+
+  // ---- bookmarks ----
+  const persistBookmarks = (list: Bookmark[]) => {
+    setBookmarks(list);
+    try {
+      localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(list));
+    } catch {}
+  };
+
+  const saveBookmark = () => {
+    const name = bookmarkName.trim() || `Bookmark ${new Date().toLocaleString("he-IL")}`;
+    const payload = { org, positions, fontSizes, lineStyle, selectedId, snapEnabled, gridSize };
+    const bm: Bookmark = { id: uid(), name, createdAt: Date.now(), payload };
+    persistBookmarks([bm, ...bookmarks].slice(0, 50));
+    setBookmarkName("");
+    setSaveMsg("Bookmark נשמר ✅");
+    setTimeout(() => setSaveMsg(""), 1200);
+  };
+
+  const loadBookmark = (bm: Bookmark) => {
+    setOrg(bm.payload.org);
+    setPositions(bm.payload.positions);
+    setFontSizes(bm.payload.fontSizes);
+    setLineStyle({ ...initialLine, ...bm.payload.lineStyle });
+    setSelectedId(bm.payload.selectedId || bm.payload.org.id);
+    setSnapEnabled(bm.payload.snapEnabled ?? true);
+    setGridSize(bm.payload.gridSize ?? 12);
+  };
+
+  const deleteBookmark = (id: string) => persistBookmarks(bookmarks.filter((b) => b.id !== id));
+
+  // ---- PNG export ----
+  const saveAsPNG = async () => {
+    if (!chartRef.current) return;
+    setPngMsg("מייצא PNG...");
+    setPngUrl("");
+    if (pngBlobUrl) URL.revokeObjectURL(pngBlobUrl);
+
+    const node = chartRef.current;
+    const width = Math.max(node.scrollWidth, node.getBoundingClientRect().width);
+    const height = Math.max(node.scrollHeight, node.getBoundingClientRect().height);
+
+    const clone = node.cloneNode(true) as HTMLElement;
+    clone.style.transform = "";
+    clone.style.position = "relative";
+    clone.style.width = `${width}px`;
+    clone.style.height = `${height}px`;
+
+    const inlineStyles = (src: Element, dst: Element) => {
+      const cs = window.getComputedStyle(src);
+      let style = "";
+      for (let i = 0; i < cs.length; i++) style += `${cs[i]}:${cs.getPropertyValue(cs[i])};`;
+      (dst as HTMLElement).setAttribute("style", style);
+      Array.from(src.children).forEach((c, i) => inlineStyles(c, dst.children[i]));
+    };
+    inlineStyles(node, clone);
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(height));
+    const fo = document.createElementNS("http://www.w3.org/2000/svg", "foreignObject");
+    fo.setAttribute("width", "100%");
+    fo.setAttribute("height", "100%");
+
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+    wrapper.style.background = "#f8fafc";
+    wrapper.style.width = `${width}px`;
+    wrapper.style.height = `${height}px`;
+    wrapper.appendChild(clone);
+    fo.appendChild(wrapper);
+    svg.appendChild(fo);
+
+    const svgStr = new XMLSerializer().serializeToString(svg);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      const scale = 2;
+      canvas.width = Math.ceil(width * scale);
+      canvas.height = Math.ceil(height * scale);
+      const ctx = canvas.getContext("2d")!;
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, 0, 0);
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const bUrl = URL.createObjectURL(blob);
+        setPngBlobUrl(bUrl);
+        setPngUrl(canvas.toDataURL("image/png"));
+        const a = document.createElement("a");
+        a.href = bUrl;
+        a.download = "org-chart.png";
+        a.click();
+        setPngMsg("PNG מוכן ✅");
+        setTimeout(() => setPngMsg(""), 3000);
+      });
+    };
+    img.onerror = () => setPngMsg("ייצוא נכשל ❌");
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgStr);
+  };
+
+  // ---- edit ops ----
+  const onPatch = (patch: Partial<OrgNode>) =>
+    selectedNode && setOrg((prev) => updateNode(prev, selectedId, patch));
+
+  const onAddChild = () => {
+    if (!selectedNode) return;
+    const child: OrgNode = { id: uid(), title: "", name: "", role: "", children: [] };
+    setOrg((prev) => addChild(prev, selectedId, child));
+    setSelectedId(child.id);
+  };
+
+  const onDelete = () => {
+    if (selectedId === org.id) return;
+    setOrg((prev) => removeNode(prev, selectedId));
+    setPositions((prev) => {
+      const cp = { ...prev };
+      delete cp[selectedId];
+      return cp;
+    });
+    setSelectedId(org.id);
+  };
+
+  // ---- dragging ----
+  const snap = (v: number) => Math.round(v / gridSize) * gridSize;
+
+  const startDrag = (id: string, e: React.PointerEvent) => {
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const cur = positions[id] || { x: 0, y: 0 };
+    dragRef.current = { id, startX: e.clientX, startY: e.clientY, origX: cur.x, origY: cur.y };
+  };
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    const st = dragRef.current;
+    if (!st) return;
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+    const rawX = st.origX + dx;
+    const rawY = st.origY + dy;
+    setPositions((prev) => ({
+      ...prev,
+      [st.id]: {
+        x: snapEnabled ? snap(rawX) : rawX,
+        y: snapEnabled ? snap(rawY) : rawY
+      }
+    }));
+    scheduleRectRefresh();
+  };
+
+  const endDrag = () => {
+    dragRef.current = null;
+    scheduleRectRefresh();
+  };
+
+  const nudge = (dx: number, dy: number) => {
+    setPositions((prev) => {
+      const cur = prev[selectedId] || { x: 0, y: 0 };
+      const rawX = cur.x + dx;
+      const rawY = cur.y + dy;
+      return {
+        ...prev,
+        [selectedId]: {
+          x: snapEnabled ? snap(rawX) : rawX,
+          y: snapEnabled ? snap(rawY) : rawY
+        }
+      };
+    });
+    scheduleRectRefresh();
+  };
+
+  const resetPos = () => {
+    setPositions((prev) => {
+      const cp = { ...prev };
+      delete cp[selectedId];
+      return cp;
+    });
+    scheduleRectRefresh();
+  };
+
+  // ---- measurements ----
+  const registerRef = (id: string, el: HTMLButtonElement | null) => {
+    boxRefs.current[id] = el;
+  };
+
+  const getRelRect = (id: string) => {
+    const el = boxRefs.current[id];
+    const container = chartRef.current;
+    if (!el || !container) return null;
+    const r = el.getBoundingClientRect();
+    const cr = container.getBoundingClientRect();
+    return {
+      left: r.left - cr.left + container.scrollLeft,
+      top: r.top - cr.top + container.scrollTop,
+      width: r.width,
+      height: r.height,
+      right: r.right - cr.left + container.scrollLeft,
+      bottom: r.bottom - cr.top + container.scrollTop
+    };
+  };
+
+  const strokeDasharray = lineStyle.dash > 0 ? `${lineStyle.dash} ${lineStyle.dash}` : undefined;
+
+  // ---- Render ----
+  return (
+    <div dir="rtl" className="min-h-screen bg-slate-50 text-slate-900">
+      <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6 max-w-none mx-auto px-6 py-6">
+        {/* Sidebar */}
+        <aside className="bg-white border border-slate-200 rounded-2xl shadow-sm p-4 sticky top-4 h-fit">
+          <h2 className="text-lg font-bold text-slate-900 mb-3">עורך מבנה</h2>
+
+          <div className="grid grid-cols-3 gap-2 mb-2">
+            <button
+              type="button"
+              onClick={saveAll}
+              className="bg-slate-900 text-white rounded-xl px-3 py-2 text-sm hover:bg-slate-800"
+            >
+              שמור הכל
+            </button>
+            <button
+              type="button"
+              onClick={saveAsPNG}
+              className="bg-white border border-slate-200 text-slate-900 rounded-xl px-3 py-2 text-sm hover:bg-slate-50"
+            >
+              שמור PNG
+            </button>
+            <button
+              type="button"
+              onClick={resetAll}
+              className="bg-white border border-slate-200 text-slate-800 rounded-xl px-3 py-2 text-sm hover:bg-slate-50"
+            >
+              איפוס
+            </button>
+          </div>
+
+          {saveMsg && <div className="text-xs text-slate-600 mb-1">{saveMsg}</div>}
+          {pngMsg && <div className="text-xs text-slate-600 mb-2">{pngMsg}</div>}
+
+          {(pngBlobUrl || pngUrl) && (
+            <div className="space-y-2 mb-3">
+              {pngBlobUrl && (
+                <a
+                  href={pngBlobUrl}
+                  download="org-chart.png"
+                  className="block text-center bg-emerald-600 text-white rounded-xl px-3 py-2 text-sm hover:bg-emerald-500"
+                >
+                  הורד PNG עכשיו
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => window.open(pngBlobUrl || pngUrl, "_blank")}
+                className="w-full bg-white border border-slate-200 text-slate-900 rounded-xl px-3 py-2 text-sm hover:bg-slate-50"
+              >
+                פתח PNG בטאב חדש
+              </button>
+              {pngUrl && <img src={pngUrl} alt="preview" className="w-full h-auto rounded-lg border border-slate-200" />}
+            </div>
+          )}
+
+          {/* Bookmarks */}
+          <div className="border border-slate-200 rounded-xl p-3 bg-slate-50/40 mb-3">
+            <div className="text-xs font-semibold text-slate-800 mb-2">Bookmarks</div>
+            <div className="flex gap-2">
+              <input
+                className="flex-1 border border-slate-200 rounded-lg px-2 py-1 text-sm bg-white"
+                placeholder="שם ל-Bookmark"
+                value={bookmarkName}
+                onChange={(e) => setBookmarkName(e.target.value)}
+              />
+              <button
+                type="button"
+                onClick={saveBookmark}
+                className="bg-slate-900 text-white rounded-lg px-2 py-1 text-sm hover:bg-slate-800"
+              >
+                שמור
+              </button>
+            </div>
+
+            {bookmarks.length === 0 ? (
+              <div className="text-[11px] text-slate-500 mt-2">עדיין אין Bookmarks.</div>
+            ) : (
+              <div className="mt-2 space-y-1 max-h-40 overflow-auto">
+                {bookmarks.map((b) => (
+                  <div key={b.id} className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => loadBookmark(b)}
+                      className="flex-1 text-right px-2 py-1 rounded-lg text-sm hover:bg-white border border-transparent hover:border-slate-200"
+                    >
+                      {b.name}
+                      <div className="text-[10px] text-slate-400">{new Date(b.createdAt).toLocaleString("he-IL")}</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteBookmark(b.id)}
+                      className="px-2 py-1 text-xs text-rose-600 hover:bg-rose-50 rounded-lg"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Tree nav */}
+          <div className="mb-4 max-h-[40vh] overflow-auto pr-1">
+            <TreeList node={org} selectedId={selectedId} onSelect={setSelectedId} />
+          </div>
+
+          {/* Line controls */}
+          <div className="border border-slate-200 rounded-xl p-3 bg-white space-y-2 mb-3">
+            <div className="text-xs font-semibold text-slate-800">קווים מחברים</div>
+            <label className="text-[11px] text-slate-600">צבע קו</label>
+            <input
+              type="color"
+              value={lineStyle.color}
+              onChange={(e) => setLineStyle((ls) => ({ ...ls, color: e.target.value }))}
+              className="w-full h-9 rounded-md border border-slate-200"
+            />
+
+            <label className="text-[11px] text-slate-600">עובי: {lineStyle.thickness}px</label>
+            <input
+              type="range"
+              min={1}
+              max={4}
+              step={1}
+              value={lineStyle.thickness}
+              onChange={(e) => setLineStyle((ls) => ({ ...ls, thickness: Number(e.target.value) }))}
+              className="w-full"
+            />
+
+            <label className="text-[11px] text-slate-600">סגנון</label>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setLineStyle((ls) => ({ ...ls, dash: 0 }))}
+                className={`flex-1 rounded-lg py-1.5 text-xs border ${
+                  lineStyle.dash === 0 ? "bg-slate-900 text-white border-slate-900" : "bg-white border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                רציף
+              </button>
+              <button
+                type="button"
+                onClick={() => setLineStyle((ls) => ({ ...ls, dash: 6 }))}
+                className={`flex-1 rounded-lg py-1.5 text-xs border ${
+                  lineStyle.dash > 0 ? "bg-slate-900 text-white border-slate-900" : "bg-white border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                מקווקו
+              </button>
+            </div>
+
+            <label className="text-[11px] text-slate-600">שקיפות: {Math.round(lineStyle.opacity * 100)}%</label>
+            <input
+              type="range"
+              min={30}
+              max={100}
+              step={5}
+              value={Math.round(lineStyle.opacity * 100)}
+              onChange={(e) => setLineStyle((ls) => ({ ...ls, opacity: Number(e.target.value) / 100 }))}
+              className="w-full"
+            />
+
+            <label className="text-[11px] text-slate-600">גובה bus אנכי: {lineStyle.vGap}px</label>
+            <input
+              type="range"
+              min={6}
+              max={80}
+              step={2}
+              value={lineStyle.vGap}
+              onChange={(e) => setLineStyle((ls) => ({ ...ls, vGap: Number(e.target.value) }))}
+              className="w-full"
+            />
+
+            <button
+              type="button"
+              onClick={() => setLineStyle(initialLine)}
+              className="w-full bg-white border border-slate-200 rounded-lg py-1.5 text-xs hover:bg-slate-50"
+            >
+              איפוס קווים
+            </button>
+          </div>
+
+          {/* Snap + fonts */}
+          <div className="border border-slate-200 rounded-xl p-3 bg-white mb-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-slate-800">Snap to grid</div>
+              <label className="flex items-center gap-2 text-xs text-slate-700">
+                <input type="checkbox" checked={snapEnabled} onChange={(e) => setSnapEnabled(e.target.checked)} /> פעיל
+              </label>
+            </div>
+            <label className="text-[11px] text-slate-600">גודל גריד: {gridSize}px</label>
+            <input
+              type="range"
+              min={6}
+              max={30}
+              step={2}
+              value={gridSize}
+              onChange={(e) => setGridSize(Number(e.target.value))}
+              className="w-full"
+            />
+          </div>
+
+          <div className="border border-slate-200 rounded-xl p-3 bg-slate-50/40 space-y-2 mb-3">
+            <div className="text-xs font-semibold text-slate-800">פונטים</div>
+            <label className="text-[11px] text-slate-600">מחלקות: {fontSizes.dept}px</label>
+            <input
+              type="range"
+              min={10}
+              max={20}
+              value={fontSizes.dept}
+              onChange={(e) => setFontSizes((fs) => ({ ...fs, dept: Number(e.target.value) }))}
+              className="w-full"
+            />
+            <label className="text-[11px] text-slate-600">שמות: {fontSizes.name}px</label>
+            <input
+              type="range"
+              min={12}
+              max={22}
+              value={fontSizes.name}
+              onChange={(e) => setFontSizes((fs) => ({ ...fs, name: Number(e.target.value) }))}
+              className="w-full"
+            />
+            <label className="text-[11px] text-slate-600">תפקידים: {fontSizes.role}px</label>
+            <input
+              type="range"
+              min={10}
+              max={18}
+              value={fontSizes.role}
+              onChange={(e) => setFontSizes((fs) => ({ ...fs, role: Number(e.target.value) }))}
+              className="w-full"
+            />
+          </div>
+
+          {/* Edit form */}
+          <div className="space-y-2">
+            <label className="text-xs text-slate-600">כותרת</label>
+            <input
+              className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm bg-white"
+              value={selectedNode?.title ?? ""}
+              onChange={(e) => onPatch({ title: e.target.value })}
+            />
+            <label className="text-xs text-slate-600">שם</label>
+            <input
+              className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm bg-white"
+              value={selectedNode?.name ?? ""}
+              onChange={(e) => onPatch({ name: e.target.value })}
+            />
+            <label className="text-xs text-slate-600">תפקיד</label>
+            <input
+              className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm bg-white"
+              value={selectedNode?.role ?? ""}
+              onChange={(e) => onPatch({ role: e.target.value })}
+            />
+
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onAddChild}
+                className="bg-slate-900 text-white rounded-xl px-3 py-2 text-sm hover:bg-slate-800"
+              >
+                הוסף תיבה מתחת
+              </button>
+              <button
+                type="button"
+                onClick={onDelete}
+                disabled={selectedId === org.id}
+                className="bg-white border border-slate-200 text-slate-800 rounded-xl px-3 py-2 text-sm hover:bg-slate-50 disabled:opacity-40"
+              >
+                מחק תיבה
+              </button>
+            </div>
+
+            <div className="pt-2">
+              <div className="text-xs text-slate-600 mb-1">הזזה</div>
+              <div className="grid grid-cols-3 gap-2 items-center justify-items-center">
+                <div />
+                <button
+                  type="button"
+                  onClick={() => nudge(0, -10)}
+                  className="w-full bg-white border border-slate-200 rounded-xl py-2 text-sm hover:bg-slate-50"
+                >
+                  ↑
+                </button>
+                <div />
+                <button
+                  type="button"
+                  onClick={() => nudge(10, 0)}
+                  className="w-full bg-white border border-slate-200 rounded-xl py-2 text-sm hover:bg-slate-50"
+                >
+                  →
+                </button>
+                <button
+                  type="button"
+                  onClick={resetPos}
+                  className="w-full bg-white border border-slate-200 rounded-xl py-2 text-xs hover:bg-slate-50"
+                >
+                  איפוס
+                </button>
+                <button
+                  type="button"
+                  onClick={() => nudge(-10, 0)}
+                  className="w-full bg-white border border-slate-200 rounded-xl py-2 text-sm hover:bg-slate-50"
+                >
+                  ←
+                </button>
+                <div />
+                <button
+                  type="button"
+                  onClick={() => nudge(0, 10)}
+                  className="w-full bg-white border border-slate-200 rounded-xl py-2 text-sm hover:bg-slate-50"
+                >
+                  ↓
+                </button>
+                <div />
+              </div>
+            </div>
+
+            {selectedId === org.id && <div className="text-xs text-slate-500 pt-1">* לא ניתן למחוק את התיבה העליונה</div>}
+          </div>
+        </aside>
+
+        {/* Chart */}
+        <main className="overflow-x-auto">
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 mb-6">
+            <h1 className="text-3xl font-bold text-slate-900">מבנה ארגוני</h1>
+            <p className="text-base text-slate-600 mt-1">גרור תיבות חופשי לקימפוזיציה של מצגת</p>
+          </div>
+
+          <div
+            ref={chartRef}
+            className="relative"
+            onPointerMove={onPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+          >
+            {/* Smart merged connectors */}
+            <svg key={rectsTick} className="absolute inset-0 pointer-events-none" width="100%" height="100%">
+              {(() => {
+                // Group children by parent
+                const groups: Record<string, string[]> = {};
+                edges.forEach((e) => ((groups[e.parentId] ||= []).push(e.childId)));
+
+                const paths: React.ReactNode[] = [];
+
+                Object.entries(groups).forEach(([parentId, childIds]) => {
+                  const pr = getRelRect(parentId);
+                  if (!pr) return;
+
+                  const pCenterX = pr.left + pr.width / 2;
+                  const pCenterY = pr.top + pr.height / 2;
+
+                  // Collect child rects
+                  const childRects = childIds
+                    .map((cid) => ({ cid, r: getRelRect(cid) }))
+                    .filter((x): x is { cid: string; r: NonNullable<ReturnType<typeof getRelRect>> } => !!x.r);
+                  if (childRects.length === 0) return;
+
+                  // Split to two logical groups (above / below) so mixed dragging still looks sane
+                  const above: typeof childRects = [];
+                  const below: typeof childRects = [];
+                  childRects.forEach((c) => {
+                    const cCenterY = c.r.top + c.r.height / 2;
+                    (cCenterY < pCenterY ? above : below).push(c);
+                  });
+
+                  const commonProps = {
+                    fill: "none",
+                    stroke: lineStyle.color,
+                    strokeWidth: lineStyle.thickness,
+                    strokeOpacity: lineStyle.opacity,
+                    strokeDasharray
+                  } as const;
+
+                  const renderBusGroup = (list: typeof childRects, dir: "above" | "below") => {
+                    if (list.length === 0) return;
+
+                    const childCentersX = list.map((c) => c.r.left + c.r.width / 2);
+                    const minX = Math.min(...childCentersX);
+                    const maxX = Math.max(...childCentersX);
+
+                    const minChildTop = Math.min(...list.map((c) => c.r.top));
+                    const maxChildBottom = Math.max(...list.map((c) => c.r.bottom));
+
+                    const trunkStartY = dir === "above" ? pr.top : pr.bottom;
+                    // Bus sits between parent and children with a gap.
+                    // IMPORTANT: keep bus strictly on the correct side of the parent,
+                    // even if some children are very close or get dragged across.
+                    let busY =
+                      dir === "above"
+                        ? Math.min(pr.top - lineStyle.vGap, maxChildBottom + lineStyle.vGap)
+                        : Math.max(pr.bottom + lineStyle.vGap, minChildTop - lineStyle.vGap);
+
+                    // Hard safety clamps so the bus never crosses into the parent box.
+                    if (dir === "above") busY = Math.min(busY, pr.top - 4);
+                    if (dir === "below") busY = Math.max(busY, pr.bottom + 4);
+
+                    paths.push(
+                      <path
+                        key={`${parentId}-trunk-${dir}`}
+                        d={`M ${pCenterX} ${trunkStartY} V ${busY}`}
+                        {...commonProps}
+                      />
+                    );
+                    paths.push(
+                      <path key={`${parentId}-bus-${dir}`} d={`M ${minX} ${busY} H ${maxX}`} {...commonProps} />
+                    );
+
+                    list.forEach(({ cid, r }) => {
+                      const cCenterX = r.left + r.width / 2;
+                      const attachY = dir === "above" ? r.bottom : r.top; // attach to nearer edge
+                      paths.push(
+                        <path
+                          key={`${parentId}-${cid}-drop-${dir}`}
+                          d={`M ${cCenterX} ${busY} V ${attachY}`}
+                          {...commonProps}
+                        />
+                      );
+                    });
+                  };
+
+                  renderBusGroup(above, "above");
+                  renderBusGroup(below, "below");
+                });
+
+                return paths;
+              })()}
+            </svg>
+
+            <div className="relative z-10 pb-16">
+              <Level
+                node={org}
+                level={0}
+                selectedId={selectedId}
+                onSelect={setSelectedId}
+                positions={positions}
+                onStartDrag={startDrag}
+                fontSizes={fontSizes}
+                registerRef={registerRef}
+              />
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
